@@ -1,0 +1,9 @@
+node_modules/
+dist/
+bundle/
+.anna/
+*.local
+.env*
+!.env.example
+*.tsbuildinfo
+test-results/

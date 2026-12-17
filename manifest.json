@@ -1,0 +1,10 @@
+{
+  "schema": 4,
+  "required_executas": [],
+  "optional_executas": [],
+  "ui": {
+    "bundle": {"entry":"index.html","format":"static-spa"},
+    "views": [{"name":"main","default":true,"title":"准点汇报","default_size":{"w":1280,"h":840},"min_size":{"w":360,"h":560},"single_instance":true}],
+    "browser_permissions":["microphone"]
+  }
+}
