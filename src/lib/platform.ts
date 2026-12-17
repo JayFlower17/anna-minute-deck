@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { z } from 'zod'
+import type { VoiceSession } from './realtime'
 import type { Completion, Request } from './types'
 
 // The standalone build must never load the SDK, even when embedded in an iframe.
@@ -14,18 +15,22 @@ const ledgerSchema = z.object({
   slides: z.int().nonnegative(),
   feedback: z.int().nonnegative(),
   pending: z.boolean(),
+  voiceLimit: z.int().min(0).max(7200).default(120),
+  voiceSeconds: z.int().nonnegative().default(0),
   requestId: z.string().optional(),
   model: z.string().optional(),
 })
 type Ledger = z.infer<typeof ledgerSchema>
 type Budget = Ledger & {
-  setLimits: (tokenLimit: number, cuLimit: number, rounds: number) => void
+  setLimits: (tokenLimit: number, cuLimit: number, rounds: number, voiceLimit?: number) => void
   reset: () => void
 }
 const initial: Ledger = {
   tokenLimit: 30000,
   cuLimit: 10,
   rounds: 1,
+  voiceLimit: 120,
+  voiceSeconds: 0,
   used: 0,
   cu: 0,
   outline: 0,
@@ -77,10 +82,7 @@ interface Host {
     }>
   }
   audio: {
-    transcribe: (
-      args: object,
-      options?: { timeoutMs: number },
-    ) => Promise<{ text: string; billedCostCU: number }>
+    session: (options: { llm: 'none'; language: 'zh'; maxDurationSec: number }) => Promise<VoiceSession>
   }
 }
 let connection: Promise<Host> | undefined
@@ -172,7 +174,13 @@ function configure(ledger: Ledger) {
 }
 export const useBudget = create<Budget>(() => ({
   ...offlineLedger(),
-  setLimits(tokenLimit, cuLimit, rounds) {
+  setLimits(tokenLimit, cuLimit, rounds, voiceLimit = useBudget.getState().voiceLimit) {
+    if (
+      !Number.isSafeInteger(voiceLimit) ||
+      voiceLimit < useBudget.getState().voiceSeconds ||
+      voiceLimit > 7200
+    )
+      throw Error('转写上限须为整数秒，不能低于已用秒数或超过 7200 秒。')
     if (
       !Number.isSafeInteger(tokenLimit) ||
       tokenLimit <= 0 ||
@@ -180,11 +188,11 @@ export const useBudget = create<Budget>(() => ({
       ![1, 2].includes(rounds)
     )
       throw Error('请填写正整数 Token、正数 CU，并选择 1 或 2 轮。')
-    configure({ ...useBudget.getState(), tokenLimit, cuLimit, rounds })
+    configure({ ...useBudget.getState(), tokenLimit, cuLimit, rounds, voiceLimit })
   },
   reset() {
-    const { tokenLimit, cuLimit, rounds } = useBudget.getState()
-    configure({ ...initial, tokenLimit, cuLimit, rounds })
+    const { tokenLimit, cuLimit, rounds, voiceLimit } = useBudget.getState()
+    configure({ ...initial, tokenLimit, cuLimit, rounds, voiceLimit })
   },
 }))
 export async function loadDraft(): Promise<string | null> {
@@ -199,7 +207,7 @@ export async function saveDraft(data: string): Promise<void> {
   localStorage.setItem(draftKey, data)
 }
 
-type Stage = Request['stage'] | 'audio'
+type Stage = Request['stage']
 function check(tokens: number, cu: number, remaining = Infinity) {
   const b = useBudget.getState()
   if (!Number.isSafeInteger(tokens) || tokens < 0 || !Number.isFinite(cu) || cu < 0)
@@ -209,7 +217,7 @@ function check(tokens: number, cu: number, remaining = Infinity) {
   if (!(remaining >= cu)) throw Error('Anna 可用额度不足，已停止请求。')
 }
 function count(ledger: Ledger, stage: Stage) {
-  return stage === 'audio' ? ledger : { ...ledger, [stage]: ledger[stage] + 1 }
+  return { ...ledger, [stage]: ledger[stage] + 1 }
 }
 export function mockCharge(stage: Request['stage'], tokens: number): void {
   if (online) throw Error('正式版本不接受模拟记账。')
@@ -246,37 +254,25 @@ export function lowCostModel(models: Model[]) {
     choices[0]
   )
 }
-async function choose(serviceType: 'text' | 'stt') {
-  const { models, quota } = await (await host()).llm.catalog({ serviceType })
-  const model =
-    serviceType === 'text'
-      ? lowCostModel(models)
-      : (models.find((m) => m.pricing?.unit === 'per_second' && typeof m.pricing.cuPerSecond === 'number') ??
-        models.find((m) => m.isUserPreferred) ??
-        models.find((m) => m.isPlatformDefault) ??
-        models[0])
-  if (!model?.modelName || !model.pricing || !Number.isFinite(quota?.remainingCU))
+async function chooseText() {
+  const { models, quota } = await (await host()).llm.catalog({ serviceType: 'text' })
+  const model = lowCostModel(models)
+  if (!model || !Number.isFinite(quota?.remainingCU))
     throw Error('暂时无法确认 Anna 模型、价格或余量，本次未发送。')
   return { model, remaining: quota.remainingCU }
 }
-// Only request pricing metadata here. No user documents or recordings are sent.
-export async function pricingNote(type: 'text' | 'stt') {
-  const { model, remaining } = await choose(type)
-  const p = model.pricing
-  const label = type === 'text' ? '文字（低价优先）' : '转写'
-  const rate =
-    p.unit === 'per_million_tokens'
-      ? '每百万 Token 输入 ' + p.inputCU + ' CU，输出 ' + p.outputCU + ' CU'
-      : typeof p.cuPerSecond === 'number'
-        ? '每秒 ' + p.cuPerSecond + ' CU'
-        : '平台未提供按秒报价，可回听后手动填写原话'
+export async function pricingNote() {
+  const { model, remaining } = await chooseText()
   return (
-    label +
-    ' · ' +
+    '文字 · ' +
     model.modelName +
-    ' · ' +
-    rate +
-    (type === 'text' ? '。账户剩余 ' + remaining + ' CU。' : '。')
+    ' · 每百万 Token 输入 ' +
+    model.pricing.inputCU +
+    ' CU，输出 ' +
+    model.pricing.outputCU +
+    ' CU。账户剩余 ' +
+    remaining +
+    ' CU。'
   )
 }
 function costText(model: Model, input: number, output: number) {
@@ -381,7 +377,7 @@ export const complete: Completion = async (req) => {
   }
   return exclusive(async () => {
     const service = await host()
-    const { model, remaining } = await choose('text')
+    const { model, remaining } = await chooseText()
     const input = new TextEncoder().encode(req.system + req.prompt).length + 256
     check(input + req.maxTokens, costText(model, input, req.maxTokens), remaining)
     const response = await metered(
@@ -409,43 +405,58 @@ export const complete: Completion = async (req) => {
   })
 }
 
-export async function transcribe(blob: Blob, seconds: number): Promise<string> {
-  if (!online) throw Error('本地试用不上传录音，请手动填写原话。')
-  if (!(seconds > 0 && seconds <= 600) || !blob.size || blob.size > 10_000_000)
-    throw Error('请选择 10 分钟、10 MB 内的有效录音。')
-  const subtype = blob.type.split(/[;/]/)[1]
-  const format = subtype === 'mp4' ? 'm4a' : subtype === 'mpeg' ? 'mp3' : subtype
-  if (!['webm', 'ogg', 'm4a', 'mp3', 'wav', 'flac'].includes(format))
-    throw Error('录音格式不支持，请手动填写原话。')
+// Realtime ASR only reports duration. Never subtract a wallet delta as if it
+// were a receipt. Reserve the upload allowance before sending any PCM, then
+// return unused whole seconds when the recording ends (including cancellation).
+export type VoicePass = {
+  open: () => Promise<VoiceSession>
+  settle: (sent: number) => Promise<void>
+}
+export function voiceReservation(ledger: Ledger, seconds: number) {
+  if (ledger.pending) throw Error(unknownCost)
+  if (
+    !Number.isSafeInteger(seconds) ||
+    seconds < 1 ||
+    seconds > 1200 ||
+    seconds + ledger.voiceSeconds > ledger.voiceLimit
+  )
+    throw Error('超出项目转写时长，请减少本轮秒数或修改预算。')
+  return ledgerSchema.parse({ ...ledger, voiceSeconds: ledger.voiceSeconds + seconds })
+}
+export async function reserveSpeech(seconds: number): Promise<VoicePass> {
+  if (!online) throw Error('本地试用不上传录音。')
   return exclusive(async () => {
     const service = await host()
-    const [voice, review] = await Promise.all([choose('stt'), choose('text')])
-    const { unit, cuPerSecond, minBilledSeconds = 0, costMultiplier = 1 } = voice.model.pricing
-    if (unit !== 'per_second' || cuPerSecond === undefined || !(cuPerSecond >= 0))
-      throw Error('无法确认转写单价，请手动填写原话。')
-    const cost = Math.max(Math.ceil(seconds), minBilledSeconds) * cuPerSecond * Math.max(1, costMultiplier)
-    // Reserve room for a short review as well as transcription. The actual
-    // transcript receives a new, exact prompt preflight before review.
-    const reviewInput = 4096 + Math.ceil(seconds) * 18
-    check(
-      reviewInput + 1200,
-      cost + costText(review.model, reviewInput, 1200),
-      Math.min(voice.remaining, review.remaining),
-    )
-    const bytes = new Uint8Array(await blob.arrayBuffer())
-    let binary = ''
-    for (let i = 0; i < bytes.length; i += 16384)
-      binary += String.fromCharCode(...bytes.subarray(i, i + 16384))
-    const audioBase64 = btoa(binary)
-    const model = voice.model.modelName
-    const result = await metered(
-      'audio',
-      model,
-      () => service.audio.transcribe({ audioBase64, format, language: 'zh', model }, { timeoutMs: 130000 }),
-      (r) => ({ tokens: 0, cu: r.billedCostCU, model }),
-    )
-    if (!result.text?.trim()) throw Error('未识别到原话，请手动填写。')
-    return result.text
+    if (typeof service.audio?.session !== 'function')
+      throw Error('当前 Anna 版本不支持实时转写，请改用录音试讲。')
+    const { quota } = await service.llm.catalog({ serviceType: 'stt' })
+    if (!Number.isFinite(quota?.remainingCU) || quota.remainingCU <= 0)
+      throw Error('无法确认可用额度，请改用录音试讲。')
+    const reserved = voiceReservation(useBudget.getState(), seconds)
+    await writeKey(budgetKey, reserved)
+    commit(reserved)
+    let released = false
+    return {
+      async open() {
+        if (released) throw Error('本次转写已结束。')
+        return service.audio.session({ llm: 'none', language: 'zh', maxDurationSec: seconds + 20 })
+      },
+      async settle(sent: number) {
+        if (released) return
+        released = true
+        const unused = seconds - Math.min(seconds, Math.max(0, Math.ceil(sent)))
+        if (!Number.isFinite(unused) || unused === 0) return
+        const current = useBudget.getState()
+        if (current.voiceSeconds !== reserved.voiceSeconds) return
+        const next = commit({ ...current, voiceSeconds: current.voiceSeconds - unused })
+        try {
+          await writeKey(budgetKey, next)
+        } catch {
+          useBudget.setState({ voiceSeconds: reserved.voiceSeconds })
+          throw Error('时长未能同步，已保留本轮预留秒数。')
+        }
+      },
+    }
   })
 }
 

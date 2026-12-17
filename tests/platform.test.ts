@@ -4,7 +4,8 @@ import {
   complete,
   mockCharge,
   online,
-  transcribe,
+  reserveSpeech,
+  voiceReservation,
   useBudget,
   saveDraft,
   loadDraft,
@@ -86,7 +87,7 @@ test('未对账时不自动重发，离线录音无上传路径', async () => {
   try {
     assert.throws(() => mockCharge('slides', 10), /核实/)
     assert.throws(() => useBudget.getState().reset(), /核实/)
-    await assert.rejects(transcribe(new Blob(['offline']), 1), /不上传/)
+    await assert.rejects(reserveSpeech(1), /不上传/)
   } finally {
     useBudget.setState({ pending: false })
   }
@@ -119,4 +120,14 @@ test('撤回或覆盖草稿不会覆盖用量', async () => {
     else Reflect.deleteProperty(globalThis, 'localStorage')
     Reflect.deleteProperty(globalThis, 'window')
   }
+})
+test('实时转写独立预留秒数，超时长或计费待核对时不再发送', () => {
+  const b = { ...useBudget.getState(), voiceLimit: 60, voiceSeconds: 45, pending: false }
+  const next = voiceReservation(b, 15)
+  assert.equal(next.voiceSeconds, 60)
+  assert.equal(next.used, b.used)
+  assert.equal(next.cu, b.cu)
+  for (const n of [0, 16, NaN, 1.5]) assert.throws(() => voiceReservation(b, n))
+  assert.throws(() => voiceReservation({ ...b, pending: true }, 1))
+  assert.throws(() => voiceReservation(next, 1))
 })

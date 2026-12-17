@@ -24,7 +24,7 @@ import Training from './Training'
 import { makeOutline, makeSlides } from './lib/generation'
 import { balance, fitSpeech, recommendCount } from './lib/timing'
 import { version, type History } from './lib/practice'
-import { useBudget, online, loadDraft, saveDraft, mockCharge, complete, transcribe } from './lib/platform'
+import { useBudget, online, loadDraft, saveDraft, mockCharge, complete } from './lib/platform'
 import type { Brief, Outline, Slide, Theme } from './lib/types'
 
 type Project = {
@@ -410,7 +410,6 @@ export default function App() {
           online={online}
           rounds={b.rounds}
           complete={complete}
-          transcribe={transcribe}
           onSettings={() => budget(true)}
           onClose={(i) => {
             select(i)

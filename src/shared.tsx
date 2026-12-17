@@ -47,21 +47,28 @@ export function Budget({ close }: { close: () => void }) {
   useEffect(() => {
     if (!online) return
     let current = true
-    void Promise.all(
-      (['text', 'stt'] as const).map((type) =>
-        pricingNote(type).catch((e) => (type === 'text' ? '文字' : '转写') + ' · ' + msg(e)),
-      ),
-    ).then((items) => {
-      if (current) setRates(items)
-    })
+    void pricingNote()
+      .catch(msg)
+      .then((rate) => {
+        if (current) setRates([rate])
+      })
     return () => {
       current = false
     }
   }, [])
   const [t, token] = useState(b.tokenLimit),
     [c, cost] = useState(b.cuLimit),
-    [r, round] = useState(b.rounds)
-  const bad = !Number.isSafeInteger(t) || t < Math.max(1, b.used) || !Number.isFinite(c) || c <= 0 || c < b.cu
+    [r, round] = useState(b.rounds),
+    [v, voice] = useState(b.voiceLimit)
+  const bad =
+    !Number.isSafeInteger(t) ||
+    t < Math.max(1, b.used) ||
+    !Number.isFinite(c) ||
+    c <= 0 ||
+    c < b.cu ||
+    !Number.isSafeInteger(v) ||
+    v < b.voiceSeconds ||
+    v > 7200
   return (
     <Dialog title="项目用量" close={close}>
       <p className="note">
@@ -80,7 +87,7 @@ export function Budget({ close }: { close: () => void }) {
         ))}
       </div>
       <p>
-        已用 {b.used.toLocaleString()} Token　{+b.cu.toFixed(4)} CU
+        文字已用 {b.used.toLocaleString()} Token　{+b.cu.toFixed(4)} CU
       </p>
       {online && (
         <div className="note">
@@ -94,10 +101,28 @@ export function Budget({ close }: { close: () => void }) {
           <input type="number" min="1" value={t || ''} onChange={(e) => token(+e.target.value)} />
         </label>
         <label>
-          总费用上限（CU）
+          文字费用上限（CU）
           <input type="number" min=".01" step=".1" value={c || ''} onChange={(e) => cost(+e.target.value)} />
         </label>
       </div>
+      {online && (
+        <>
+          <label>
+            项目实时转写上限（秒）
+            <input
+              type="number"
+              min={b.voiceSeconds}
+              max={7200}
+              step={1}
+              value={v}
+              onChange={(e) => voice(+e.target.value)}
+            />
+          </label>
+          <p className="note">
+            已计入 {b.voiceSeconds} 秒，按每轮发送时长向上取整。语音由 Anna 另行计费，不含在文字 CU 中。
+          </p>
+        </>
+      )}
       <label>
         每次深度复盘最多请求
         <select value={r} onChange={(e) => round(+e.target.value)}>
@@ -106,7 +131,11 @@ export function Budget({ close }: { close: () => void }) {
         </select>
       </label>
       {b.pending && <p className="warn">还有用量待核对，暂不发起新请求。</p>}
-      {bad && <p className="warn">上限须为正数，不能低于已用量。Token 请填整数。</p>}
+      {bad && (
+        <p className="warn">
+          上限不能低于已用量。文字预算须为正，Token 和转写秒数须为整数，转写最多 7200 秒。
+        </p>
+      )}
       {error && (
         <p role="alert" className="warn">
           {error}
@@ -118,7 +147,7 @@ export function Budget({ close }: { close: () => void }) {
           disabled={bad || b.pending}
           onClick={() => {
             try {
-              b.setLimits(t, c, r)
+              b.setLimits(t, c, r, v)
               close()
             } catch (e) {
               report(msg(e))

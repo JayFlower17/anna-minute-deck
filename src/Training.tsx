@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   ArrowRight,
+  Captions,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -21,6 +22,8 @@ import { checkPointUnits, reviewTrial, type Feedback } from './lib/training'
 import type { Slide, Theme, Completion } from './lib/types'
 import type { TrialClip } from './lib/microphone'
 import './lib/microphone.js'
+import { LiveTrial } from './lib/liveTrial'
+import { useBudget } from './lib/platform'
 import './training.css'
 
 type TrainingProps = {
@@ -35,7 +38,6 @@ type TrainingProps = {
   onRecord: (index: number, seconds: number) => void
   onApply: (index: number, patch: Partial<Slide>) => void
   onSettings: () => void
-  transcribe: (blob: Blob, seconds: number) => Promise<string>
   complete: Completion
 }
 
@@ -49,7 +51,7 @@ type Entry = {
   transcript?: string
   cache?: { online: boolean; text: string; feedback: Feedback }
 }
-type Stage = 'prepare' | 'running' | 'finishing' | 'summary' | 'page' | 'input' | 'result'
+type Stage = 'prepare' | 'consent' | 'running' | 'finishing' | 'summary' | 'page' | 'input' | 'result'
 type Mode = '关键词' | '逐字稿' | '脱稿'
 const failure = (error: unknown) => (error instanceof Error ? error.message : '操作失败，请稍后重试。')
 const number = (i: number) => String(i + 1).padStart(2, '0')
@@ -63,11 +65,13 @@ function Rehearsal({
   minutes,
   first,
   recording,
+  live,
   onRecord,
   onEnd,
 }: Pick<TrainingProps, 'slides' | 'theme' | 'full' | 'minutes' | 'onRecord'> & {
   first: number
   recording: boolean
+  live?: LiveTrial
   onEnd: (entries: Entry[]) => void
 }) {
   const [index, setIndex] = useState(first)
@@ -102,10 +106,21 @@ function Rehearsal({
     const at = performance.now()
     accumulated.current = elapsed(at)
     started.current = at
+    live?.pause(!paused)
     if (recording) mic.pause(!paused)
     setNow(at)
     setPaused(!paused)
   }
+
+  useEffect(() => {
+    if (!live || paused) return
+    const pauseHidden = () => {
+      if (document.hidden && !finished.current) toggle()
+    }
+    document.addEventListener('visibilitychange', pauseHidden)
+    pauseHidden()
+    return () => document.removeEventListener('visibilitychange', pauseHidden)
+  }, [paused, index, live])
 
   function advance(end: boolean) {
     if (finished.current || records.current.at(-1)?.index === index) return
@@ -119,6 +134,7 @@ function Rehearsal({
       onEnd(records.current)
       return
     }
+    live?.next(index + 1)
     if (recording) mic.begin(index + 1)
     started.current = at
     accumulated.current = 0
@@ -129,7 +145,7 @@ function Rehearsal({
 
   return (
     <div
-      className="tr-stage"
+      className={'tr-stage' + (live ? ' tr-with-captions' : '')}
       onKeyDown={(e) => {
         if (e.repeat) return
         if (e.key === 'Escape') {
@@ -203,6 +219,31 @@ function Rehearsal({
           {recording && mic.warning && <span className="tr-warning">{mic.warning}</span>}
         </aside>
       </div>
+      {live && (
+        <section className="tr-captions" aria-label="实时字幕">
+          <div>
+            <span>
+              <Captions size={17} />
+              {live.active ? (paused ? '转写暂停' : '实时转写') : '转写已停止'}　{Math.ceil(live.sent)} /{' '}
+              {live.limit} 秒
+            </span>
+            {live.active && (
+              <button type="button" onClick={() => void live.finish()}>
+                停止转写
+              </button>
+            )}
+          </div>
+          <p aria-live="polite">
+            {live.text(index).slice(-76) ||
+              (!live.active
+                ? '本页暂无转写，可回听后手动填写。'
+                : paused
+                  ? '已暂停发送语音'
+                  : '请开始讲述，字幕会显示在这里。')}
+          </p>
+          {live.warning && <small className="tr-warning">{live.warning}</small>}
+        </section>
+      )}
       <footer className="tr-controls">
         <button className="tr-toggle" onClick={toggle}>
           {paused ? <Play size={17} /> : <Pause size={17} />}
@@ -218,12 +259,19 @@ function Rehearsal({
 }
 
 export default function Training(props: TrainingProps) {
-  const { online, rounds, theme, onClose, onApply, onSettings, onRecord, complete, transcribe } = props
+  const { online, rounds, theme, onClose, onApply, onSettings, onRecord, complete } = props
   const [slides] = useState(() => structuredClone(props.slides))
   const [full, setFull] = useState(props.full)
   const [first, setFirst] = useState(full ? 0 : props.startIndex)
   const [stage, setStage] = useState<Stage>('prepare')
   const [recording, setRecording] = useState(false)
+  const budget = useBudget()
+  const available = Math.max(0, budget.voiceLimit - budget.voiceSeconds)
+  const [limit, setLimit] = useState(30)
+  const cap = Math.min(available, limit)
+  const voice = useRef<LiveTrial | undefined>(undefined)
+  const [, redraw] = useState(0)
+  const [speechInfo, setSpeechInfo] = useState('')
   const [entries, setEntries] = useState<Entry[]>([])
   const [selected, setSelected] = useState(0)
   const [message, setMessage] = useState('')
@@ -252,6 +300,8 @@ export default function Training(props: TrainingProps) {
     function clear() {
       serial.current++
       waiting.current = false
+      voice.current?.cancel()
+      voice.current = undefined
       mic.clear()
     }
     function onLeave() {
@@ -259,6 +309,7 @@ export default function Training(props: TrainingProps) {
       setEntries([])
       setBusy('')
       setStage('prepare')
+      setSpeechInfo('')
       setRecording(false)
     }
     window.addEventListener('pagehide', onLeave)
@@ -281,6 +332,8 @@ export default function Training(props: TrainingProps) {
     setStage(next)
   }
   function stop() {
+    voice.current?.cancel()
+    voice.current = undefined
     serial.current++
     waiting.current = false
     setBusy('')
@@ -292,6 +345,9 @@ export default function Training(props: TrainingProps) {
     onClose(at)
   }
   function retry(all: boolean) {
+    setSpeechInfo('')
+    voice.current?.cancel()
+    voice.current = undefined
     mic.clear()
     setFull(all)
     setFirst(all ? 0 : index)
@@ -301,7 +357,7 @@ export default function Training(props: TrainingProps) {
     go('prepare')
   }
 
-  async function start(withMic: boolean) {
+  async function start(withMic: boolean, live = false) {
     if (waiting.current) return
     waiting.current = true
     setMessage('')
@@ -309,12 +365,27 @@ export default function Training(props: TrainingProps) {
     if (withMic) {
       setBusy('等待麦克风授权…')
       try {
-        await mic.open()
-        if (id !== serial.current) return
-        mic.begin(first)
+        if (live) {
+          const instance = new LiveTrial(cap, () => redraw((n) => n + 1))
+          voice.current = instance
+          await instance.start(first, setBusy)
+          if (id !== serial.current) return
+        } else {
+          await mic.open()
+          if (id !== serial.current) return
+          mic.begin(first)
+        }
       } catch (error) {
         if (id !== serial.current) return
         mic.clear()
+        const trial = voice.current
+        voice.current = undefined
+        if (trial) {
+          await trial.finish()
+          trial.cancel()
+          if (id !== serial.current) return
+          setStage('prepare')
+        }
         waiting.current = false
         setBusy('')
         setMessage(failure(error))
@@ -330,12 +401,35 @@ export default function Training(props: TrainingProps) {
   async function finish(records: Entry[]) {
     const id = ++serial.current
     go('finishing')
-    const clips = recording ? await mic.finish().catch(() => []) : []
+    const trial = voice.current
+    const [clips] = await Promise.all([
+      recording ? mic.finish().catch(() => []) : Promise.resolve([] as TrialClip[]),
+      trial?.finish(),
+    ])
     if (id !== serial.current) return
     const rows = records.map((row) => {
       const clip = clips.find((c) => c.i === row.index)
-      return { ...row, clip, text: clip?.text ?? '', source: clip?.text ? '本机转写' : undefined }
+      const transcript = trial?.finalText(row.index)
+      return {
+        ...row,
+        clip,
+        transcript,
+        text: transcript || clip?.text || '',
+        source: transcript ? 'Anna 实时转写' : clip?.text ? '本机转写' : undefined,
+      }
     })
+    if (trial) {
+      const info = [
+        '本轮发送 ' + Number(trial.sent.toFixed(1)) + ' 秒',
+        trial.recognized ? '平台识别 ' + Number(trial.recognized.toFixed(1)) + ' 秒' : '',
+        trial.warning || (!rows.some((r) => r.transcript) ? '未收到完整原话，请回听后手动补充。' : ''),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      setSpeechInfo(info)
+      trial.cancel()
+      voice.current = undefined
+    }
     const over = (row: Entry) => row.seconds - slides[row.index].sec
     const worst = rows.reduce((best, row, i) => (over(row) > over(rows[best]) ? i : best), 0)
     setSelected(worst)
@@ -349,35 +443,26 @@ export default function Training(props: TrainingProps) {
     setMessage('已删除本页录音、原话和建议。')
   }
 
-  async function request(kind: 'audio' | 'feedback') {
+  async function request() {
     if (!entry || waiting.current || !canSend) return
     const id = ++serial.current
     const stopped = () => id !== serial.current
     waiting.current = true
     setMessage('')
     try {
-      if (kind === 'audio') {
-        if (!online || !entry.clip?.url) return
-        setBusy('正在转写本页录音…')
-        const result = await transcribe(entry.clip.blob, Math.ceil(entry.exact))
-        if (stopped()) return
-        if (!result.trim()) throw Error('没有识别出原话，请回听并手动补充。')
-        changed({ text: result.trim(), transcript: result.trim(), source: 'Anna 转写' })
-      } else {
-        const feedback = await reviewTrial({
-          page,
-          seconds: entry.seconds,
-          text,
-          online,
-          rounds,
-          stopped,
-          complete,
-          onRound: (round) => setBusy(online ? '正在核对原话 · 第 ' + round + ' 轮' : '正在检查本页…'),
-        })
-        if (stopped()) return
-        changed({ cache: { text, feedback, online } })
-        go('result')
-      }
+      const feedback = await reviewTrial({
+        page,
+        seconds: entry.seconds,
+        text,
+        online,
+        rounds,
+        stopped,
+        complete,
+        onRound: (round) => setBusy(online ? '正在核对原话 · 第 ' + round + ' 轮' : '正在检查本页…'),
+      })
+      if (stopped()) return
+      changed({ cache: { text, feedback, online } })
+      go('result')
     } catch (error) {
       if (!stopped()) setMessage(failure(error))
     } finally {
@@ -390,6 +475,7 @@ export default function Training(props: TrainingProps) {
 
   const labels = {
     prepare: full ? '全稿试讲' : '试讲第 ' + (index + 1) + ' 页',
+    consent: '实时转写',
     running: '试讲中',
     finishing: '试讲结束',
     summary: entries.length === slides.length ? '全稿试讲结束' : '本次练到第 ' + entries.length + ' 页',
@@ -428,7 +514,7 @@ export default function Training(props: TrainingProps) {
       aria-label={labels[stage]}
       onCancel={(e) => {
         e.preventDefault()
-        if (stage !== 'running') close(stage === 'prepare' ? props.startIndex : index)
+        if (stage !== 'running') close(stage === 'prepare' || stage === 'consent' ? props.startIndex : index)
       }}
     >
       {stage === 'running' ? (
@@ -439,6 +525,7 @@ export default function Training(props: TrainingProps) {
           minutes={props.minutes}
           full={full}
           recording={recording}
+          live={voice.current}
           onRecord={onRecord}
           onEnd={finish}
         />
@@ -449,7 +536,7 @@ export default function Training(props: TrainingProps) {
             <button
               aria-label="关闭试讲"
               className="tr-close"
-              onClick={() => close(stage === 'prepare' ? props.startIndex : index)}
+              onClick={() => close(stage === 'prepare' || stage === 'consent' ? props.startIndex : index)}
             >
               <X size={19} />
             </button>
@@ -475,14 +562,102 @@ export default function Training(props: TrainingProps) {
                 </span>
                 <ChevronRight />
               </button>
+              {online && (
+                <button
+                  className="tr-choice"
+                  disabled={pending}
+                  onClick={() => {
+                    setLimit(30)
+                    go('consent')
+                  }}
+                >
+                  <Captions />
+                  <span>
+                    <strong>实时转写</strong>边讲边看字幕，按页保留原话。由 Anna 按时长计费。
+                  </span>
+                  <ChevronRight />
+                </button>
+              )}
               <p className="tr-note">
                 {cleanupNote}
-                {online ? '只有你主动选择在线转写时才发送本页音频。' : '录音和转写均留在本机。'}
+                {online ? '只有开启实时转写才会发送语音。' : '录音和转写均留在本机。'}
               </p>
               {settings}
             </>
           )}
-          {stage === 'finishing' && <p role="status">正在整理本机录音…</p>}
+          {stage === 'consent' && (
+            <>
+              <p>
+                <strong>
+                  {full ? '全稿试讲 · ' + slides.length + ' 页' : '试讲第 ' + (first + 1) + ' 页'}
+                </strong>
+                <br />
+                本机将保留录音，并同步发送语音给 Anna 识别。讲完后可逐页核对，再决定是否发送文字复盘。
+              </p>
+              <label className="tr-cap">
+                本轮最多发送
+                <select
+                  aria-label="本轮转写上限"
+                  value={pending ? voice.current?.limit : cap}
+                  disabled={pending || !available}
+                  onChange={(e) => setLimit(+e.target.value)}
+                >
+                  {[
+                    ...new Set([
+                      10,
+                      30,
+                      60,
+                      120,
+                      180,
+                      300,
+                      600,
+                      1200,
+                      Math.min(1200, available),
+                      pending ? (voice.current?.limit ?? 0) : cap,
+                    ]),
+                  ]
+                    .filter((n) => n <= available || n === voice.current?.limit)
+                    .sort((a, b) => a - b)
+                    .map((n) => (
+                      <option key={n} value={n}>
+                        {n} 秒
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <p className="tr-note">
+                按识别时长另计 CU，无法预估确切费用。达到上限或停止转写后，仍可在本机录音。切到后台时会暂停。
+              </p>
+              {!pending && (
+                <div className="tr-line">
+                  <span>项目剩余 {available} 秒</span>
+                  <button className="tr-link" onClick={onSettings}>
+                    预算设置
+                  </button>
+                </div>
+              )}
+              {!pending && !available && (
+                <p className="tr-error">本项目转写时长已用完，请调整预算或使用录音试讲。</p>
+              )}
+              {budget.pending && <p className="tr-error">项目有待核对的费用，请选择本机录音或仅计时。</p>}
+              <footer className="tr-foot">
+                <button className="tr-secondary" disabled={pending} onClick={() => go('prepare')}>
+                  返回
+                </button>
+                <button
+                  className="tr-action"
+                  disabled={pending || cap <= 0 || budget.pending}
+                  onClick={() => start(true, true)}
+                >
+                  开始实时转写
+                </button>
+              </footer>
+            </>
+          )}
+          {stage === 'finishing' && (
+            <p role="status">{voice.current ? '正在整理最后一句和本机录音…' : '正在整理本机录音…'}</p>
+          )}
+          {speechInfo && (stage === 'summary' || stage === 'page') && <p className="tr-note">{speechInfo}</p>}
           {stage === 'summary' && (
             <>
               <p>
@@ -546,6 +721,12 @@ export default function Training(props: TrainingProps) {
                   <b>{Math.abs(gap)} 秒</b>
                 </div>
               </div>
+              {entry.transcript && (
+                <div className="tr-words">
+                  <strong>本页转写</strong>
+                  <p>{entry.text || '已清空，可在深度优化中重新核对。'}</p>
+                </div>
+              )}
               {player}
               {recording && mic.warning && <p className="tr-note">{mic.warning}</p>}
               <button className="tr-choice tr-focus" onClick={() => go('input')}>
@@ -583,26 +764,16 @@ export default function Training(props: TrainingProps) {
                 第 {index + 1} 页 · {page.title}　{entry.seconds} / {page.sec} 秒
               </p>
               {player}
-              {entry.clip?.url && entry.transcript && !text && (
+              {entry.transcript && !text && (
                 <button
                   className="tr-link"
                   onClick={() => {
-                    changed({ text: entry.transcript, source: 'Anna 转写' })
+                    changed({ text: entry.transcript, source: 'Anna 实时转写' })
                     setMessage('')
                   }}
                 >
                   恢复本轮转写 · 无需重新发送
                 </button>
-              )}
-              {entry.clip?.url && online && !entry.transcript && !text && (
-                <div className="tr-send">
-                  <p className="tr-note">
-                    可自行听写，或将本页约 {Math.ceil(entry.exact)} 秒录音发送给 Anna，按时长计费。
-                  </p>
-                  <button className="tr-secondary" disabled={!canSend} onClick={() => request('audio')}>
-                    发送本页录音给 Anna 转写
-                  </button>
-                </div>
               )}
               <label className="tr-field">
                 <span>
@@ -643,7 +814,7 @@ export default function Training(props: TrainingProps) {
                   <button
                     className="tr-action"
                     disabled={!text || text.length > 2400 || (!cached && !canSend)}
-                    onClick={() => (cached ? go('result') : request('feedback'))}
+                    onClick={() => (cached ? go('result') : request())}
                   >
                     {cached ? '查看本轮建议' : online ? '确认并发送给 Anna' : '确认并本地分析'}
                     <ArrowRight size={16} />
@@ -733,7 +904,10 @@ export default function Training(props: TrainingProps) {
               <button
                 className="tr-link"
                 onClick={() => {
-                  if (stage === 'prepare') mic.clear()
+                  if (stage === 'prepare' || stage === 'consent') {
+                    mic.clear()
+                    setStage('prepare')
+                  }
                   stop()
                 }}
               >
